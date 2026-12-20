@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      blender_e2e:
+        description: Run the Blender end-to-end test on Xvfb
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON: "3.12"
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+      - run: uv sync --locked
+      - name: Run unit tests
+        run: >-
+          uv run --locked python -m unittest -v
+          tests.test_bridge tests.test_cli tests.test_frame tests.test_keys
+          tests.test_scene_state tests.test_session tests.test_viewport
+
+  blender:
+    name: Blender end-to-end test
+    if: github.event_name == 'workflow_dispatch' && inputs.blender_e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BLENDER_RELEASE: blender-5.1.2-linux-x64
+      BLENDER_SHA256: aaccb355f50183979b698bcce7467103a76261b5fa59f4972295842662a285fb
+      BCU_MODE: virtual
+      BCU_THREADS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+      - run: uv sync --locked
+      - name: Install Xvfb and Blender runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libgl1 libgl1-mesa-dri libvulkan1 \
+            libx11-6 libxrender1 libxfixes3 libxi6 libxkbcommon0 libsm6
+      - name: Cache the Blender archive
+        id: blender-cache
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/${{ env.BLENDER_RELEASE }}.tar.xz
+          key: ${{ runner.os }}-${{ env.BLENDER_RELEASE }}-${{ env.BLENDER_SHA256 }}
+      - name: Download Blender
+        if: steps.blender-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 --output "$BLENDER_RELEASE.tar.xz" \
+            "https://download.blender.org/release/Blender5.1/$BLENDER_RELEASE.tar.xz"
+      - name: Verify and extract Blender
+        working-directory: ${{ runner.temp }}
+        run: |
+          printf '%s  %s\n' "$BLENDER_SHA256" "$BLENDER_RELEASE.tar.xz" | sha256sum --check
+          tar -xf "$BLENDER_RELEASE.tar.xz"
+          printf 'BLENDER_BIN=%s/%s/blender\n' "$RUNNER_TEMP" "$BLENDER_RELEASE" >> "$GITHUB_ENV"
+      - name: Run Blender on Xvfb
+        run: |
+          mkdir -p work
+          uv run --locked python -m unittest -v tests.test_blender

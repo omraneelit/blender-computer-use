@@ -1,0 +1,4 @@
+[run]
+source = bcu
+parallel = true
+sigterm = true

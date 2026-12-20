@@ -5,16 +5,16 @@ to build it, which files it touches, and what "done" means. Items 1 and 2 come f
 
 ## Current state (2026-12-20)
 
-- 18 MCP tools in `server.py`: start/stop, screenshot, zoom, move_pointer, click, mouse_down/up,
+- MCP tools in `bcu/server.py`: start/stop, screenshot, zoom, move_pointer, click, mouse_down/up,
   drag, scroll, press_key, hold_key, type_text, cursor_position, wait, run_python, open_blend,
-  save_blend.
+  save_blend, viewport_info, project_point, screen_to_world, checkpoint, undo, list_undo.
 - `bcu/display.py` (X11 + XTest via python-xlib), `bcu/session.py` (actions, timing, coordinate
   scaling), `bcu/bridge.py` (Unix-socket Python bridge loaded with `--python`, runs on a timer
   in Blender's main thread), `bcu/blender.py` (process, settings from `BCU_*` env), `bcu/frame.py`,
   `bcu/keys.py`.
 - Desktop mode (real X11 screen, GPU, user profile) is the default; virtual mode (Xvfb) is used by
   `tests/test_blender.py`.
-- 38 tests pass: `uv run --locked python -m unittest discover -s tests -t . -v`.
+- Run tests with `uv run --locked python -m unittest discover -s tests -t . -v`.
 - Registered in Claude Code user config (`~/.claude.json` → `mcpServers.blender-computer-use`).
 - Dev machine limits: 4 cores, 7 GB RAM, runs hot. One Blender at a time, `BCU_THREADS=2`.
 
@@ -25,6 +25,9 @@ mouse is never touched.
 ---
 
 ## 1. World-to-screen helpers (`project_point`, `viewport_info`)
+
+**Status.** Implemented and verified in Blender on Xvfb with scaled screenshots, quad view,
+and increased UI scaling.
 
 **Why.** Clicking a vertex, an object or a gizmo handle by guessing from pixels is the biggest
 source of misses. Blender can compute exactly where any world point lands on screen.
@@ -58,6 +61,9 @@ source of misses. Blender can compute exactly where any world point lands on scr
 
 ## 2. Stop when the user touches the mouse
 
+**Status.** Implemented. Unit tests and an isolated X11 run in desktop mode verified abort,
+button and modifier release, and recovery after a screenshot. The physical mouse check is pending.
+
 **Why.** In desktop mode the server moves the real pointer. If the user grabs the mouse, the
 server currently keeps going and fights them.
 
@@ -87,6 +93,11 @@ server currently keeps going and fights them.
 
 ## 3. Scene state with every screenshot
 
+**Status.** Implemented and verified for Object Mode and Edit Mode on Xvfb. Idle bridge probes
+took 4–6 ms. Software redraws can exceed 30 ms, so the screenshot still returns when the
+one-second scene-state timeout expires. Recent Blender reports are visible in the image when
+Blender displays them.
+
 **Why.** Many mistakes come from not knowing the mode (Object vs Edit vs Sculpt), the active
 tool, or that an operator failed.
 
@@ -100,6 +111,9 @@ screenshot's text line. Make it skippable (`state=False`) and keep it fast (< 30
 
 ## 4. Optional screenshot after actions
 
+**Status.** Implemented for all five actions. The Blender test uses a scaled screenshot from
+`press_key` to target the next click, and verifies that clicking selects the cube.
+
 **Why.** Every action is currently followed by a separate screenshot call: two round trips.
 
 **Build.** Add `look: bool = False` and `max_size` to click, drag, scroll, press_key, type_text;
@@ -109,6 +123,10 @@ when true, wait the settle time and return `[text, Image]`. Update the frame lik
 it work for the next click.
 
 ## 5. Undo checkpoints
+
+**Status.** Implemented. In Blender, one-step and two-step undo returned the cube to its
+checkpoint location. `list_undo` shows the recorded checkpoint names, which reset when
+Blender opens a file. Blender manages the actual undo stack and can discard recorded steps.
 
 **Why.** Booleans, remeshes and sculpt passes can wreck a model; quick rollback makes
 experimenting safe.
@@ -122,6 +140,10 @@ checkpoint names. Alternative for big steps: save a numbered `.blend` copy in a 
 
 ## 6. Put the user's pointer back
 
+**Status.** Implemented for click, drag, and scroll when `BCU_RESTORE_POINTER=1` in desktop
+mode. Unit tests and a desktop-mode run on an isolated X11 display verified restoration,
+yielding to external movement, and recovery after a screenshot.
+
 **Why.** After each action in desktop mode the pointer is left wherever the action ended.
 
 **Build.** Optional (`BCU_RESTORE_POINTER=1`): remember the pointer before an action and move it
@@ -130,36 +152,36 @@ back after. Must not fight item 2: update the expected position after restoring.
 
 ## 7. License
 
-The repository is public with no license, so nobody may legally reuse it. Choose one (MIT is the
-usual choice) and add `LICENSE` plus `license = "MIT"` in `pyproject.toml`.
+**Status.** Implemented with an MIT `LICENSE` and `license = "MIT"` in `pyproject.toml`.
 
 ## 8. CI on GitHub Actions
 
-- Job 1: `uv sync --locked`, unit tests (`tests.test_keys`, `tests.test_frame`,
-  `tests.test_bridge`, later `test_viewport`, `test_session`).
-- Job 2 (optional, slower): install Xvfb/xauth, download Blender 5.1.x Linux tarball (cache it),
-  run `tests.test_blender` in virtual mode with `BLENDER_BIN` set.
+**Status.** The workflow runs unit tests on pushes and pull requests using `uv sync --locked`.
+An optional manual job installs Xvfb, caches and verifies the Blender 5.1.2 archive, and runs
+`tests.test_blender` in virtual mode with `BLENDER_BIN` set.
 
 ## 9. Measure coverage of the server process
 
-`bcu/session.py`, `display.py`, `blender.py` show 0% because they run in the server subprocess.
-Add a `.coveragerc` with `[run] parallel = true` and start the server with
-`COVERAGE_PROCESS_START` (via a `sitecustomize.py` or `coverage run` in `launch.sh` when an env
-var is set), then `coverage combine`. Target 80%.
+**Status.** The CLI starts subprocess coverage when `COVERAGE_PROCESS_START` names the coverage
+configuration. The README shows how to combine the test runner and MCP server data and check the
+80% target.
 
 ## 10. Easy install
 
-Add `[project.scripts] blender-computer-use = "bcu.cli:main"` (move `server.py`'s main into
-`bcu/cli.py`, handle virtual mode by re-executing under `xvfb-run`), so users can run
-`uvx --from git+https://github.com/omraneelit/blender-computer-use blender-computer-use`.
+**Status.** The package exposes a `blender-computer-use` command for `uvx`. Both it and
+`launch.sh` use the same CLI for desktop mode and virtual mode under `xvfb-run`.
+
+## 11. Several Blender windows
+
+**Status.** `list_windows` reports visible windows with their titles, sizes and stable session
+indices. `select_window` directs screenshots and input to one window. Switching invalidates
+the previous screenshot coordinates. If a selected window closes, choose another explicitly.
 
 ## Later
 
 - **Native GNOME Wayland:** screenshots via `org.freedesktop.portal.Screenshot` (needs a one-time
   user approval) or the ScreenCast portal + PipeWire; input via `ydotool` (uinput, needs a udev
   rule). Only needed for apps that are not X11 clients; Blender already works through XWayland.
-- **Several Blender windows:** list them (main, Preferences, render) and let tools target one by
-  index instead of always the largest.
 - **Sculpt pressure:** XTest cannot send pen pressure. A virtual tablet through
   `python-evdev`/uinput with `ABS_PRESSURE` would allow pressure-sensitive strokes.
 - **Faster typing:** batch key events without per-character sync for long strings.

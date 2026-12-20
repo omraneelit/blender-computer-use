@@ -23,6 +23,8 @@ class Settings:
     width: int
     height: int
     executable: str | None
+    takeover: bool = True
+    restore_pointer: bool = False
 
     @classmethod
     def from_env(cls, env: dict) -> "Settings":
@@ -40,7 +42,9 @@ class Settings:
         executable = env.get("BLENDER_BIN") or (
             str(INSTALLED) if INSTALLED.is_file() else shutil.which("blender")
         )
-        return cls(mode, profile, threads, width, height, executable)
+        takeover = env.get("BCU_TAKEOVER", "").lower() != "off"
+        restore_pointer = env.get("BCU_RESTORE_POINTER") == "1"
+        return cls(mode, profile, threads, width, height, executable, takeover, restore_pointer)
 
 
 def validate_blend_path(path: str, must_exist: bool) -> Path:

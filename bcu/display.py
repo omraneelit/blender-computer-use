@@ -3,7 +3,7 @@ from contextlib import contextmanager
 import time
 
 from PIL import Image
-from Xlib import X, Xatom, display
+from Xlib import X, Xatom, display, error
 from Xlib.ext import xtest
 from Xlib.protocol import event
 
@@ -20,6 +20,8 @@ class X11:
             raise RuntimeError("The X server has no XTEST extension, so input cannot be sent.")
         self.root = self.display.screen().root
         self._pid_atom = self.display.intern_atom("_NET_WM_PID")
+        self._title_atom = self.display.intern_atom("_NET_WM_NAME")
+        self._utf8_atom = self.display.intern_atom("UTF8_STRING")
         self._active_atom = self.display.intern_atom("_NET_ACTIVE_WINDOW")
         self._shift = self.keycode(self._keysym("Shift_L"))
 
@@ -34,29 +36,38 @@ class X11:
         return screen.width_in_pixels, screen.height_in_pixels
 
     def _pid(self, window) -> int | None:
-        try:
-            prop = window.get_full_property(self._pid_atom, Xatom.CARDINAL)
-        except Exception:  # The window vanished while we looked.
-            return None
+        prop = window.get_full_property(self._pid_atom, Xatom.CARDINAL)
         return int(prop.value[0]) if prop and len(prop.value) else None
 
-    def find_window(self, pid: int):
-        """Largest viewable top-level client window owned by pid, or None."""
-        best, best_area = None, 0
+    def windows_for_pid(self, pid: int) -> list:
+        """Viewable top-level client windows owned by pid, largest first."""
+        matches = []
         pending = list(self.root.query_tree().children)
         while pending:
             window = pending.pop()
             try:
-                if self._pid(window) == pid and window.get_attributes().map_state == X.IsViewable:
-                    geometry = window.get_geometry()
-                    area = geometry.width * geometry.height
-                    if area > best_area:
-                        best, best_area = window, area
-                        continue  # Children of a client window are its own widgets.
-                pending.extend(window.query_tree().children)
-            except Exception:
-                continue
-        return best
+                if self._pid(window) == pid:
+                    if window.get_attributes().map_state == X.IsViewable:
+                        geometry = window.get_geometry()
+                        matches.append((window, geometry.width, geometry.height))
+                else:
+                    pending.extend(window.query_tree().children)
+            except error.XError:
+                continue  # A transient window may vanish during enumeration.
+        return sorted(matches, key=lambda item: (-item[1] * item[2], item[0].id))
+
+    def is_viewable(self, window) -> bool:
+        try:
+            return window.get_attributes().map_state == X.IsViewable
+        except error.BadWindow:
+            return False
+
+    def title(self, window) -> str:
+        try:
+            return (window.get_full_text_property(self._title_atom, self._utf8_atom)
+                    or window.get_wm_name() or "")
+        except error.BadWindow:
+            return ""
 
     def rect(self, window) -> tuple[int, int, int, int]:
         """Absolute (x, y, width, height) of a window's client area."""

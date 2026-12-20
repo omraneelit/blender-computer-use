@@ -1,4 +1,5 @@
-"""One Blender window you can see, click, type into and script."""
+"""One Blender process with a window selected for screenshots and input."""
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 import time
@@ -9,13 +10,13 @@ from bcu.blender import Blender, Settings
 from bcu.display import X11
 from bcu.frame import Frame, fit_scale
 from bcu.keys import char_keysym, parse_combo
+from bcu.takeover import PointerGuard, UserTookOver
+from bcu.typing import KEY_SECONDS, TYPE_SECONDS, held_modifiers, press_keysyms
 
 BUTTONS = {"left": 1, "middle": 2, "right": 3}
 SCROLL_BUTTONS = {"up": 4, "down": 5, "left": 6, "right": 7}
 WINDOW_TIMEOUT_SECONDS = 60
 SETTLE_SECONDS = 0.3
-KEY_SECONDS = 0.03
-TYPE_SECONDS = 0.012
 MULTI_CLICK_SECONDS = 0.08
 DRAG_STEP_PIXELS = 12
 DRAG_STEP_SECONDS = 0.01
@@ -26,7 +27,10 @@ class Session:
         self.settings = settings
         self.x11 = X11(display_name)
         self.blender = Blender(settings)
+        self._pointer = PointerGuard(self.x11, settings.mode == "desktop" and settings.takeover)
+        self._buttons: set[int] = set()
         self.window = None
+        self._window_indices: dict[int, int] = {}
         self.frame: Frame | None = None
 
     # Lifecycle ----------------------------------------------------------------------
@@ -40,6 +44,9 @@ class Session:
         else:
             position = (0, 0)
         self.window, self.frame = None, None
+        self._window_indices.clear()
+        self._release_buttons()
+        self._pointer.reset()
         self.blender.start(position, blend_file)
         try:
             self._wait_for_window()
@@ -53,13 +60,16 @@ class Session:
                 f"{self.settings.profile} profile). Call screenshot before clicking.")
 
     def stop(self) -> str:
+        self._release_buttons()
+        self._pointer.reset()
         self.blender.stop()
         self.window, self.frame = None, None
+        self._window_indices.clear()
         return "Blender stopped. Unsaved changes are gone."
 
     def close(self) -> None:
         try:
-            self.blender.stop()
+            self.stop()
         finally:
             self.x11.close()
 
@@ -67,20 +77,46 @@ class Session:
         deadline = time.monotonic() + WINDOW_TIMEOUT_SECONDS
         while True:
             self.blender.require_running()
-            self.window = self.x11.find_window(self.blender.process.pid)
-            if self.window is not None and self._capture_window().convert("L").getbbox():
-                return
+            windows = self.x11.windows_for_pid(self.blender.process.pid)
+            if windows:
+                self.window = windows[0][0]
+                if self._capture_window().convert("L").getbbox():
+                    self._window_indices[self.window.id] = 0
+                    return
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"Blender never showed a window.\n{self.blender.log_tail()}")
             time.sleep(0.4)
 
     def _require_window(self):
         self.blender.require_running()
-        if self.window is None or self.x11.find_window(self.blender.process.pid) is None:
-            self.window = self.x11.find_window(self.blender.process.pid)
-        if self.window is None:
-            raise RuntimeError("Blender's window is not visible (minimised or closed?).")
+        if self.window is None or not self.x11.is_viewable(self.window):
+            self.frame = None
+            self._release_buttons()
+            raise RuntimeError("The selected Blender window is no longer visible. "
+                               "Call list_windows and select_window to choose a window.")
         return self.window
+
+    def _indexed_windows(self):
+        self.blender.require_running()
+        for window, width, height in self.x11.windows_for_pid(self.blender.process.pid):
+            index = self._window_indices.setdefault(window.id, len(self._window_indices))
+            yield index, window, width, height
+
+    def list_windows(self) -> list[dict]:
+        return [
+            {"index": index, "title": self.x11.title(window), "width": width, "height": height,
+             "selected": window == self.window}
+            for index, window, width, height in sorted(self._indexed_windows())
+        ]
+
+    def select_window(self, index: int) -> None:
+        for candidate, window, _, _ in self._indexed_windows():
+            if candidate == index:
+                if window != self.window:
+                    self._release_buttons()
+                    self.window, self.frame = window, None
+                return
+        raise ValueError(f"No visible Blender window at index {index}. Call list_windows.")
 
     def _focus(self) -> None:
         self.x11.activate(self._require_window())
@@ -97,7 +133,9 @@ class Session:
         if frame.scale < 1:
             picture = picture.resize((frame.width, frame.height), Image.LANCZOS)
         self.frame = frame
-        return _png(picture), frame
+        data = _png(picture)
+        self._pointer.after_screenshot()
+        return data, frame
 
     def zoom(self, x0: int, y0: int, x1: int, y1: int, max_size: int) -> bytes:
         left, top, width, height = self._require_frame().region_to_window(x0, y0, x1, y1)
@@ -112,6 +150,13 @@ class Session:
             raise RuntimeError("Call screenshot first; coordinates refer to the latest screenshot.")
         return self.frame
 
+    def viewport_frame(self) -> Frame:
+        frame = self._require_frame()
+        _, _, width, height = self.x11.rect(self._require_window())
+        if (width, height) != (frame.window_width, frame.window_height):
+            raise RuntimeError("The Blender window was resized. Take a new screenshot.")
+        return frame
+
     def _root_point(self, x: int, y: int) -> tuple[int, int]:
         wx, wy = self._require_frame().to_window(x, y)
         left, top, _, _ = self.x11.rect(self._require_window())
@@ -125,114 +170,104 @@ class Session:
             return None
         return frame.from_window(px - left, py - top)
 
-    # Pointer ------------------------------------------------------------------------
+    # Input --------------------------------------------------------------------------
+    @contextmanager
+    def _input(self, restore: bool = False):
+        try:
+            self._pointer.check()
+            original = None
+            if (restore and self.settings.mode == "desktop" and self.settings.restore_pointer
+                    and not self._buttons):
+                original = self.x11.pointer()
+            self._focus()
+            yield
+            if original is not None:
+                self._pointer.move(*original)
+        except UserTookOver:
+            self._release_buttons()
+            raise
+
+    def _set_button(self, number: int, pressed: bool) -> None:
+        self.x11.button(number, pressed)
+        if pressed:
+            self._buttons.add(number)
+        else:
+            self._buttons.discard(number)
+
+    def _release_buttons(self) -> None:
+        for number in tuple(self._buttons):
+            self._set_button(number, False)
+
+    @contextmanager
+    def _held_button(self, number: int):
+        self._pointer.check()
+        self._set_button(number, True)
+        try:
+            yield
+        finally:
+            self._set_button(number, False)
+
     def move(self, x: int, y: int) -> None:
-        self._focus()
-        self.x11.move(*self._root_point(x, y))
+        with self._input():
+            self._pointer.move(*self._root_point(x, y))
 
     def click(self, x: int, y: int, button: str, count: int, modifiers: list[str]) -> None:
-        self.move(x, y)
-        with self._held(modifiers):
-            for index in range(count):
-                if index:
-                    time.sleep(MULTI_CLICK_SECONDS)
-                self.x11.button(BUTTONS[button], True)
-                self.x11.button(BUTTONS[button], False)
-        time.sleep(SETTLE_SECONDS)
+        with self._input(restore=True):
+            self._pointer.move(*self._root_point(x, y))
+            with held_modifiers(self.x11, modifiers):
+                for index in range(count):
+                    if index:
+                        time.sleep(MULTI_CLICK_SECONDS)
+                    with self._held_button(BUTTONS[button]):
+                        pass
+            time.sleep(SETTLE_SECONDS)
 
     def mouse_button(self, button: str, pressed: bool) -> None:
-        self._focus()
-        self.x11.button(BUTTONS[button], pressed)
-        time.sleep(SETTLE_SECONDS if not pressed else 0.05)
+        with self._input():
+            self._set_button(BUTTONS[button], pressed)
+            time.sleep(0.05 if pressed else SETTLE_SECONDS)
 
     def drag(self, path: list[tuple[int, int]], button: str, modifiers: list[str]) -> None:
-        points = [self._root_point(x, y) for x, y in path]
-        self._focus()
-        self.x11.move(*points[0])
-        time.sleep(0.05)
-        with self._held(modifiers):
-            self.x11.button(BUTTONS[button], True)
+        with self._input(restore=True):
+            points = [self._root_point(x, y) for x, y in path]
+            self._pointer.move(*points[0])
             time.sleep(0.05)
-            for start, end in zip(points, points[1:]):
-                for point in _interpolate(start, end):
-                    self.x11.move(*point)
-                    time.sleep(DRAG_STEP_SECONDS)
-            time.sleep(0.05)
-            self.x11.button(BUTTONS[button], False)
-        time.sleep(SETTLE_SECONDS)
+            with held_modifiers(self.x11, modifiers), self._held_button(BUTTONS[button]):
+                time.sleep(0.05)
+                for start, end in zip(points, points[1:]):
+                    for point in _interpolate(start, end):
+                        self._pointer.move(*point)
+                        time.sleep(DRAG_STEP_SECONDS)
+                self._pointer.pause(0.05)
+            time.sleep(SETTLE_SECONDS)
 
     def scroll(self, x: int, y: int, direction: str, amount: int, modifiers: list[str]) -> None:
-        self.move(x, y)
-        with self._held(modifiers):
-            for _ in range(amount):
-                self.x11.button(SCROLL_BUTTONS[direction], True)
-                self.x11.button(SCROLL_BUTTONS[direction], False)
-                time.sleep(0.03)
-        time.sleep(SETTLE_SECONDS)
+        with self._input(restore=True):
+            self._pointer.move(*self._root_point(x, y))
+            with held_modifiers(self.x11, modifiers):
+                for _ in range(amount):
+                    with self._held_button(SCROLL_BUTTONS[direction]):
+                        pass
+                    self._pointer.pause(0.03)
+            time.sleep(SETTLE_SECONDS)
 
-    # Keyboard -----------------------------------------------------------------------
     def press(self, combo: str, repeat: int, hold_seconds: float = 0.0) -> None:
         keysyms = parse_combo(combo)
-        self._focus()
-        for _ in range(repeat):
-            self._press_keysyms(keysyms, hold_seconds)
-        time.sleep(SETTLE_SECONDS)
+        with self._input():
+            for _ in range(repeat):
+                press_keysyms(self.x11, keysyms, hold_seconds, KEY_SECONDS, self._pointer.pause)
+            time.sleep(SETTLE_SECONDS)
 
     def type_text(self, text: str) -> None:
         keysyms = [char_keysym(char) for char in text]  # Validate everything first.
-        self._focus()
-        for keysym in keysyms:
-            self._press_keysyms([keysym], 0.0, pause=TYPE_SECONDS)
-        time.sleep(SETTLE_SECONDS)
-
-    def _press_keysyms(self, keysyms: list[int], hold: float, pause: float = KEY_SECONDS) -> None:
-        unmapped = [k for k in keysyms if self.x11.plan(k) is None]
-        if len(unmapped) > 1:
-            raise ValueError("At most one key in a combo can be missing from the keyboard layout.")
-        if unmapped:
-            with self.x11.temporary_keysym(unmapped[0]) as spare:
-                codes = [spare if k == unmapped[0] else self.x11.plan(k)[0] for k in keysyms]
-                needs_shift = any(self.x11.plan(k)[1] for k in keysyms if k != unmapped[0])
-                self._tap(codes, needs_shift, hold, pause)
-            return
-        plans = [self.x11.plan(k) for k in keysyms]
-        self._tap([code for code, _ in plans], any(shift for _, shift in plans), hold, pause)
-
-    def _tap(self, codes: list[int], needs_shift: bool, hold: float, pause: float) -> None:
-        if needs_shift and self.x11.shift_keycode not in codes:
-            codes = [self.x11.shift_keycode, *codes]
-        for code in codes:
-            self.x11.key(code, True)
-        time.sleep(max(pause, hold))
-        for code in reversed(codes):
-            self.x11.key(code, False)
-        time.sleep(pause)
-
-    def _held(self, modifiers: list[str]):
-        return _Held(self, modifiers)
+        with self._input():
+            for keysym in keysyms:
+                press_keysyms(self.x11, [keysym], 0.0, TYPE_SECONDS, self._pointer.pause)
+            time.sleep(SETTLE_SECONDS)
 
     # Python -------------------------------------------------------------------------
     def run_python(self, code: str, timeout: float) -> dict:
         return self.blender.run_python(code, timeout)
-
-
-class _Held:
-    """Hold modifier keys (ctrl, shift, alt) around a pointer action."""
-
-    def __init__(self, session: Session, modifiers: list[str]):
-        self.x11 = session.x11
-        keysyms = [k for name in dict.fromkeys(modifiers) for k in parse_combo(name)]
-        self.codes = [self.x11.plan(k)[0] for k in keysyms]
-
-    def __enter__(self):
-        for code in self.codes:
-            self.x11.key(code, True)
-        if self.codes:
-            time.sleep(KEY_SECONDS)
-
-    def __exit__(self, *exc):
-        for code in reversed(self.codes):
-            self.x11.key(code, False)
 
 
 def _interpolate(start, end):

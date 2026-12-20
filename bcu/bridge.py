@@ -13,7 +13,7 @@ import traceback
 
 MAX_MESSAGE = 16 * 1024 * 1024
 MAX_OUTPUT = 100_000
-POLL_SECONDS = 0.05
+POLL_SECONDS = 0.015
 READ_TIMEOUT_SECONDS = 10
 
 
@@ -125,6 +125,49 @@ def call(path: str, code: str, timeout: float) -> dict:
 def _blender_namespace() -> dict:
     import bpy  # Only available inside Blender.
 
+    checkpoint_names = []
+
+    @bpy.app.handlers.persistent
+    def clear_checkpoints(_filepath):
+        checkpoint_names.clear()
+
+    bpy.app.handlers.load_post.append(clear_checkpoints)
+
+    def undo_context():
+        window = max(bpy.context.window_manager.windows, key=lambda w: w.width * w.height,
+                     default=None)
+        if window is None:
+            raise RuntimeError("No Blender window is available for undo.")
+        return bpy.context.temp_override(window=window, area=None, region=None)
+
+    def push_checkpoint(name):
+        with undo_context():
+            edit = bpy.context.preferences.edit
+            if not edit.undo_steps or (bpy.context.mode == "OBJECT" and not edit.use_global_undo):
+                raise RuntimeError("Enable Blender undo in Preferences before creating a checkpoint.")
+            if "FINISHED" not in bpy.ops.ed.undo_push(message=name):
+                raise RuntimeError("Blender could not create the undo checkpoint.")
+        checkpoint_names.append(name)
+
+    def undo_steps(steps):
+        completed = 0
+        while completed < steps:
+            try:
+                with undo_context():
+                    if not bpy.ops.ed.undo.poll() or "FINISHED" not in bpy.ops.ed.undo():
+                        break
+            except RuntimeError as exc:
+                if not completed:
+                    raise
+                return f"Undid {completed} of {steps} steps. Blender stopped with {exc}"
+            completed += 1
+        if not completed:
+            raise RuntimeError("No undo step is available in the current Blender context.")
+        noun = "step" if completed == 1 else "steps"
+        if completed < steps:
+            return f"Undid {completed} of {steps} steps. Blender could not undo further."
+        return f"Undid {completed} {noun}."
+
     def view3d_override():
         """Context for bpy.ops calls that need a 3D viewport: `with view3d_override(): ...`."""
         for window in bpy.context.window_manager.windows:
@@ -134,7 +177,11 @@ def _blender_namespace() -> dict:
                     return bpy.context.temp_override(window=window, area=area, region=region)
         raise RuntimeError("No 3D viewport is open.")
 
-    return {"__name__": "__bcu__", "bpy": bpy, "view3d_override": view3d_override}
+    return {
+        "__name__": "__bcu__", "bpy": bpy, "view3d_override": view3d_override,
+        "_bcu_push_checkpoint": push_checkpoint, "_bcu_undo_steps": undo_steps,
+        "_bcu_checkpoint_names": checkpoint_names,
+    }
 
 
 def register_in_blender() -> None:
