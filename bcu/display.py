@@ -117,8 +117,17 @@ class X11:
         self.display.sync()
 
     def key(self, keycode: int, pressed: bool) -> None:
-        xtest.fake_input(self.display, X.KeyPress if pressed else X.KeyRelease, keycode)
+        self._queue_key(keycode, pressed, 0)
         self.display.sync()
+
+    def key_batch(self, events: list[tuple[int, bool, int]]) -> None:
+        """Submit a sequence of (keycode, pressed, delay in milliseconds) events."""
+        for keycode, pressed, delay in events:
+            self._queue_key(keycode, pressed, delay)
+        self.display.sync()
+
+    def _queue_key(self, keycode: int, pressed: bool, delay: int) -> None:
+        xtest.fake_input(self.display, X.KeyPress if pressed else X.KeyRelease, keycode, time=delay)
 
     def keycode(self, keysym: int) -> int:
         return self.display.keysym_to_keycode(keysym)

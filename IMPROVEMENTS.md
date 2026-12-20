@@ -177,6 +177,13 @@ configuration. The README shows how to combine the test runner and MCP server da
 indices. `select_window` directs screenshots and input to one window. Switching invalidates
 the previous screenshot coordinates. If a selected window closes, choose another explicitly.
 
+## 12. Faster typing
+
+**Status.** Longer text sends up to eight mapped characters per X11 sync, with a mouse
+takeover check before and after each batch. Return, Tab and characters that need a temporary
+key mapping are sent individually. An Xvfb test entered the same 184-character sample in
+1.59 seconds, down from 5.29 seconds.
+
 ## Later
 
 - **Native GNOME Wayland:** screenshots via `org.freedesktop.portal.Screenshot` (needs a one-time
@@ -184,4 +191,3 @@ the previous screenshot coordinates. If a selected window closes, choose another
   rule). Only needed for apps that are not X11 clients; Blender already works through XWayland.
 - **Sculpt pressure:** XTest cannot send pen pressure. A virtual tablet through
   `python-evdev`/uinput with `ABS_PRESSURE` would allow pressure-sensitive strokes.
-- **Faster typing:** batch key events without per-character sync for long strings.

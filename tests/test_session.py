@@ -12,7 +12,9 @@ class FakeX11:
     def __init__(self, _display_name):
         self.position = (0, 0)
         self.events = []
+        self.key_batches = 0
         self.interrupt_on = None
+        self.shift_keycode = 65505
 
     def pointer(self):
         return self.position
@@ -31,6 +33,11 @@ class FakeX11:
 
     def key(self, code, pressed):
         self.input(("key", code, pressed))
+
+    def key_batch(self, events):
+        self.key_batches += 1
+        for code, pressed, _delay in events:
+            self.key(code, pressed)
 
     def plan(self, keysym):
         return keysym, False
@@ -121,6 +128,27 @@ class TakeoverTest(unittest.TestCase):
         with self.assertRaises(UserTookOver):
             session.type_text("ab")
         self.assertEqual(session.x11.events, [("key", ord("a"), True), ("key", ord("a"), False)])
+
+    def test_long_typing_checks_takeover_between_complete_batches(self):
+        session = self.session()
+        session.x11.interrupt_on = ("key", ord("a"), True)
+        with self.assertRaises(UserTookOver):
+            session.type_text("a" * 40)
+        self.assertEqual(session.x11.key_batches, 1)
+        self.assertEqual(session.x11.events, [("key", ord("a"), True),
+                                              ("key", ord("a"), False)] * 8)
+
+    def test_long_typing_preserves_shift_and_control_order(self):
+        session = self.session()
+        with patch.object(session.x11, "plan",
+                          side_effect=lambda key: (ord("a"), True) if key == ord("A") else (key, False)):
+            session.type_text("aAa\naaaaaaa")
+        a, shift, enter = ord("a"), session.x11.shift_keycode, 65293
+        tap = [("key", a, True), ("key", a, False)]
+        self.assertEqual(session.x11.key_batches, 2)
+        self.assertEqual(session.x11.events,
+                         tap + [("key", shift, True)] + tap + [("key", shift, False)] + tap
+                         + [("key", enter, True), ("key", enter, False)] + tap * 7)
 
     def test_desktop_click_drag_and_scroll_restore_pointer_when_enabled(self):
         session = self.session(BCU_RESTORE_POINTER="1")

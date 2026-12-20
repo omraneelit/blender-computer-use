@@ -11,7 +11,7 @@ from bcu.display import X11
 from bcu.frame import Frame, fit_scale
 from bcu.keys import char_keysym, parse_combo
 from bcu.takeover import PointerGuard, UserTookOver
-from bcu.typing import KEY_SECONDS, TYPE_SECONDS, held_modifiers, press_keysyms
+from bcu.typing import KEY_SECONDS, held_modifiers, press_keysyms, type_keysyms
 
 BUTTONS = {"left": 1, "middle": 2, "right": 3}
 SCROLL_BUTTONS = {"up": 4, "down": 5, "left": 6, "right": 7}
@@ -261,8 +261,7 @@ class Session:
     def type_text(self, text: str) -> None:
         keysyms = [char_keysym(char) for char in text]  # Validate everything first.
         with self._input():
-            for keysym in keysyms:
-                press_keysyms(self.x11, [keysym], 0.0, TYPE_SECONDS, self._pointer.pause)
+            type_keysyms(self.x11, keysyms, self._pointer)
             time.sleep(SETTLE_SECONDS)
 
     # Python -------------------------------------------------------------------------

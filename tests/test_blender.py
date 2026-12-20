@@ -146,8 +146,24 @@ class BlenderComputerUseTest(unittest.IsolatedAsyncioTestCase):
             Image.open(BytesIO(base64.b64decode(after.data))).save(ROOT / "work" / "e2e-end.png")
 
         await self.check_window_targeting()
+        await self.check_long_typing()
         self.assertIn("stopped", await self.text("stop_blender"))
         self.assertTrue((await self.session.call_tool("screenshot", {})).isError)
+
+    async def check_long_typing(self):
+        view = await self.viewport()
+        cx, cy = view["cx"], view["cy"]
+        await self.python("""
+_area = next(a for a in bpy.context.window_manager.windows[0].screen.areas if a.type == 'VIEW_3D')
+_area.type = 'TEXT_EDITOR'
+_area.spaces.active.text = bpy.data.texts.new('Typing check')
+""")
+        await self.call("screenshot", state=False)
+        await self.text("click", x=cx, y=cy)
+        expected = ("aAaAA 0000!? Llama, café /tmp/TestFile.blend\n" * 4) + "Done"
+        self.assertIn(f"Typed {len(expected)} characters", await self.text("type_text", text=expected))
+        self.assertEqual(ast.literal_eval(await self.python("result = bpy.data.texts['Typing check'].as_string()")),
+                         expected)
 
     async def check_window_targeting(self):
         main, = json.loads(await self.text("list_windows"))

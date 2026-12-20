@@ -2,10 +2,15 @@
 from contextlib import ExitStack, contextmanager
 import time
 
+from Xlib import XK
+
 from bcu.keys import parse_combo
 
 KEY_SECONDS = 0.03
 TYPE_SECONDS = 0.012
+TYPE_BATCH_SIZE = 8
+TYPE_CONTROL_KEYS = (XK.XK_Return, XK.XK_Tab)
+KEYMAP_SETTLE_SECONDS = 0.10
 
 
 @contextmanager
@@ -44,3 +49,44 @@ def press_keysyms(x11, keysyms, hold, pause, guarded_sleep):
         with held_keys(x11, codes):
             guarded_sleep(max(pause, hold))
         time.sleep(pause)
+        if missing:
+            # Keep the temporary mapping alive while Blender drains its input queue.
+            guarded_sleep(KEYMAP_SETTLE_SECONDS)
+
+
+def type_keysyms(x11, keysyms: list[int], pointer) -> None:
+    if len(keysyms) < TYPE_BATCH_SIZE:
+        for keysym in keysyms:
+            press_keysyms(x11, [keysym], 0.0, TYPE_SECONDS, pointer.pause)
+        return
+
+    batch = []
+    for keysym in keysyms:
+        plan = x11.plan(keysym)
+        if plan is None or keysym in TYPE_CONTROL_KEYS:
+            if batch:
+                _send_typing_batch(x11, batch, pointer)
+                batch.clear()
+            # Let Blender process field changes and temporary keymap changes in order.
+            press_keysyms(x11, [keysym], 0.0, TYPE_SECONDS, pointer.pause)
+        else:
+            batch.append(plan)
+            if len(batch) == TYPE_BATCH_SIZE:
+                _send_typing_batch(x11, batch, pointer)
+                batch.clear()
+    if batch:
+        _send_typing_batch(x11, batch, pointer)
+
+
+def _send_typing_batch(x11, plans, pointer) -> None:
+    events = []
+    for code, shift in plans:
+        if shift:
+            events.append((x11.shift_keycode, True, 0))
+        # Separate event timestamps so repeated keys do not look like autorepeat.
+        events.extend(((code, True, 1), (code, False, 1)))
+        if shift:
+            events.append((x11.shift_keycode, False, 0))
+    pointer.check()
+    x11.key_batch(events)
+    pointer.check()
